@@ -26,6 +26,7 @@ import (
 	"net"
 	"net/textproto"
 	"strings"
+	"time"
 )
 
 // A Client represents a client connection to an SMTP server.
@@ -319,6 +320,10 @@ var testHookStartTLS func(*tls.Config) // nil, except for tests
 // functionality. Higher-level packages exist outside of the standard
 // library.
 func SendMail(addr string, a Auth, from string, to []string, msg []byte) error {
+	return sendMail(addr, a, from, to, msg, TLSAuto, DefaultTimeout)
+}
+
+func sendMail(addr string, a Auth, from string, to []string, msg []byte, mode TLSMode, timeout time.Duration) error {
 	if err := validateLine(from); err != nil {
 		return err
 	}
@@ -327,7 +332,7 @@ func SendMail(addr string, a Auth, from string, to []string, msg []byte) error {
 			return err
 		}
 	}
-	c, err := Dial(addr)
+	c, err := dialMode(addr, mode, timeout)
 	if err != nil {
 		return err
 	}
@@ -335,22 +340,21 @@ func SendMail(addr string, a Auth, from string, to []string, msg []byte) error {
 	if err = c.hello(); err != nil {
 		return err
 	}
-	if ok, _ := c.Extension("STARTTLS"); ok {
-
-		config := &tls.Config{ServerName: c.serverName}
-
-		//modify for InsecureMode - start
-		if InsecureMode {
-			config.InsecureSkipVerify = true
-		}
-		//modify for InsecureMode - end
-
+	offered, _ := c.Extension("STARTTLS")
+	if mode == TLSStartTLS && !offered {
+		return errNoStartTLS
+	}
+	if offered && (mode == TLSAuto || mode == TLSStartTLS) {
+		config := tlsConfig(c.serverName)
 		if testHookStartTLS != nil {
 			testHookStartTLS(config)
 		}
 		if err = c.StartTLS(config); err != nil {
 			return err
 		}
+	}
+	if a != nil && mode == TLSNone {
+		a = clearTextAuth{a}
 	}
 	if a != nil && c.ext != nil {
 		if _, ok := c.ext["AUTH"]; !ok {
@@ -380,7 +384,10 @@ func SendMail(addr string, a Auth, from string, to []string, msg []byte) error {
 	if err != nil {
 		return err
 	}
-	return c.Quit()
+	// The server has accepted the mail. A failing QUIT must not be reported
+	// as a failure, or callers that retry would send the mail again.
+	c.Quit()
+	return nil
 }
 
 // Extension reports whether an extension is support by the server.
